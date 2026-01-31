@@ -1,8 +1,10 @@
 import cv2
 import numpy as np
-from skimage.metrics import structural_similarity as ssim
 from pathlib import Path
 from tqdm import tqdm
+
+# Resolution to downscale frames for comparison (width)
+COMPARE_WIDTH = 640
 
 
 def _compute_phash(gray_frame, hash_size=16):
@@ -17,24 +19,59 @@ def _phash_distance(hash1, hash2):
     return np.count_nonzero(hash1 != hash2)
 
 
+def _downscale(frame, target_width=COMPARE_WIDTH):
+    """Downscale frame for fast comparison, preserving aspect ratio."""
+    h, w = frame.shape[:2]
+    if w <= target_width:
+        return frame
+    scale = target_width / w
+    return cv2.resize(frame, (target_width, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+
+def _calc_hist(gray):
+    """Calculate normalized grayscale histogram."""
+    hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
+    cv2.normalize(hist, hist)
+    return hist
+
+
+def _edge_density(gray_frame):
+    """Compute ratio of edge pixels using Canny. Clean slides have higher density."""
+    edges = cv2.Canny(gray_frame, 50, 150)
+    return np.count_nonzero(edges) / edges.size
+
+
+def _crop_region(frame, crop):
+    """Extract crop region from a frame."""
+    if crop:
+        x, y, w, h = crop
+        return frame[y : y + h, x : x + w]
+    return frame
+
+
 def detect_slides(
     video_path: str,
-    sample_rate: float = 2.0,
-    threshold: float = 0.85,
+    sample_rate: float = 1.0,
+    threshold: float | None = None,
     crop: tuple[int, int, int, int] | None = None,
-    phash_threshold: int = 10,
-    stable_frames: int = 3,
+    phash_threshold: int = 30,
+    min_edge_density: float = 0.02,
 ) -> list[np.ndarray]:
     """
     Detect unique slides from a video file.
 
+    Two-pass architecture for speed:
+      Pass 1: Sequential grab() to collect histograms (no random seeks).
+      Analysis: Auto-threshold + stability check using in-memory histogram array.
+      Pass 2: Seek only to confirmed candidate frames to fetch full-res images.
+
     Args:
         video_path: Path to the video file.
-        sample_rate: Frames to sample per second (default 2).
-        threshold: SSIM threshold below which a slide change is detected (default 0.85).
+        sample_rate: Frames to sample per second (default 1).
+        threshold: Histogram correlation threshold. None = auto-detect.
         crop: Optional (x, y, w, h) tuple to crop the PPT region.
         phash_threshold: Max hamming distance for two slides to be considered duplicates.
-        stable_frames: Number of consecutive similar frames to confirm a stable slide.
+        min_edge_density: Minimum Canny edge density to keep a slide (filters occlusion).
 
     Returns:
         List of slide images (BGR numpy arrays).
@@ -46,77 +83,125 @@ def detect_slides(
     fps = cap.get(cv2.CAP_PROP_FPS)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frame_interval = max(1, int(fps / sample_rate))
+    total_samples = total_frames // frame_interval
 
     video_name = Path(video_path).stem
     print(f"Processing: {video_name}")
-    print(f"  Video FPS: {fps:.1f}, Total frames: {total_frames}")
-    print(f"  Sampling every {frame_interval} frames ({sample_rate} fps)")
+    print(f"  Video FPS: {fps:.1f}, Total frames: {total_frames}, Duration: {total_frames/fps:.0f}s")
+    print(f"  Sampling every {frame_interval} frames ({sample_rate} fps), ~{total_samples} samples")
 
-    prev_gray = None
-    candidate_slides = []  # (frame_index, full_frame, crop_gray)
-    change_points = []
+    # === Pass 1: Sequential read — collect histograms ===
+    hists = []
+    sample_frame_nums = []
 
-    total_samples = total_frames // frame_interval
-    pbar = tqdm(total=total_samples, desc="  Scanning frames", unit="frame")
+    next_sample_idx = 0
+    next_sample_frame = 0
+    pbar = tqdm(total=total_samples, desc="  Scanning", unit="f")
 
-    frame_idx = 0
-    sample_count = 0
-
-    while True:
-        ret, frame = cap.read()
+    for frame_no in range(total_frames):
+        ret = cap.grab()
         if not ret:
             break
 
-        if frame_idx % frame_interval != 0:
-            frame_idx += 1
-            continue
+        if frame_no == next_sample_frame:
+            ret, frame = cap.retrieve()
+            if not ret:
+                break
 
-        sample_count += 1
-        pbar.update(1)
+            region = _crop_region(frame, crop)
+            small = _downscale(region)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            hist = _calc_hist(gray)
 
-        # Apply crop if specified
-        if crop:
-            x, y, w, h = crop
-            analysis_region = frame[y : y + h, x : x + w]
-        else:
-            analysis_region = frame
+            hists.append(hist)
+            sample_frame_nums.append(frame_no)
+            pbar.update(1)
 
-        gray = cv2.cvtColor(analysis_region, cv2.COLOR_BGR2GRAY)
-
-        if prev_gray is None:
-            # First frame is always a slide
-            candidate_slides.append((frame_idx, frame.copy(), gray.copy()))
-            prev_gray = gray.copy()
-            frame_idx += 1
-            continue
-
-        # Resize for SSIM if dimensions don't match (shouldn't happen but safety)
-        if gray.shape != prev_gray.shape:
-            prev_gray = cv2.resize(prev_gray, (gray.shape[1], gray.shape[0]))
-
-        score = ssim(prev_gray, gray)
-
-        if score < threshold:
-            change_points.append(frame_idx)
-            candidate_slides.append((frame_idx, frame.copy(), gray.copy()))
-
-        prev_gray = gray.copy()
-        frame_idx += 1
+            next_sample_idx += 1
+            next_sample_frame = next_sample_idx * frame_interval
+            if next_sample_idx >= total_samples:
+                break
 
     pbar.close()
-    cap.release()
+    n_samples = len(hists)
+    print(f"  Collected {n_samples} histograms")
 
-    print(f"  Detected {len(candidate_slides)} slide change points")
-
-    # Deduplicate using perceptual hash
-    if len(candidate_slides) == 0:
+    if n_samples == 0:
+        cap.release()
         return []
 
+    # === Analysis: auto-threshold + candidate detection + stability check ===
+
+    # Compute all consecutive correlations
+    corrs = np.empty(n_samples - 1)
+    for i in range(n_samples - 1):
+        corrs[i] = cv2.compareHist(hists[i], hists[i + 1], cv2.HISTCMP_CORREL)
+
+    # Auto-threshold from first 200 correlations
+    if threshold is None:
+        probe = corrs[:200] if len(corrs) >= 200 else corrs
+        threshold = float(np.percentile(probe, 3))
+        threshold = max(0.80, min(0.98, threshold))
+        print(f"  Auto threshold: {threshold:.4f}")
+    else:
+        print(f"  Threshold: {threshold:.4f}")
+
+    # Stability offset: how many sample steps correspond to ~1 second
+    stability_offset = max(1, round(fps / (frame_interval)))
+
+    # Find confirmed candidates
+    confirmed_sample_indices = [0]  # first frame is always a candidate
+
+    for i in range(len(corrs)):
+        if corrs[i] >= threshold:
+            continue
+
+        candidate_idx = i + 1
+        candidate_hist = hists[candidate_idx]
+        prev_hist = hists[i]
+
+        # Stability check: future frames should stay closer to candidate than to prev
+        stable = True
+        for mult in (1, 2):
+            future_idx = candidate_idx + stability_offset * mult
+            if future_idx >= n_samples:
+                break
+            future_hist = hists[future_idx]
+            corr_with_prev = cv2.compareHist(prev_hist, future_hist, cv2.HISTCMP_CORREL)
+            corr_with_cand = cv2.compareHist(candidate_hist, future_hist, cv2.HISTCMP_CORREL)
+            if corr_with_prev > corr_with_cand:
+                stable = False
+                break
+
+        if stable:
+            confirmed_sample_indices.append(candidate_idx)
+
+    print(f"  Confirmed {len(confirmed_sample_indices)} slide candidates")
+
+    if not confirmed_sample_indices:
+        cap.release()
+        return []
+
+    # === Pass 2: Seek only to confirmed frames for full-resolution images ===
+    candidate_slides = []
+    for s_idx in confirmed_sample_indices:
+        frame_num = sample_frame_nums[s_idx]
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+        ret, frame = cap.read()
+        if ret:
+            candidate_slides.append(frame)
+
+    cap.release()
+    print(f"  Fetched {len(candidate_slides)} full-resolution frames")
+
+    # === Deduplicate using perceptual hash on the CROP region ===
     unique_slides = []
     unique_hashes = []
 
-    for idx, full_frame, gray_frame in candidate_slides:
-        phash = _compute_phash(gray_frame)
+    for full_frame in candidate_slides:
+        region = _crop_region(full_frame, crop)
+        gray = cv2.cvtColor(_downscale(region), cv2.COLOR_BGR2GRAY)
+        phash = _compute_phash(gray)
 
         is_duplicate = False
         for existing_hash in unique_hashes:
@@ -129,7 +214,22 @@ def detect_slides(
             unique_hashes.append(phash)
 
     print(f"  After dedup: {len(unique_slides)} unique slides")
-    return unique_slides
+
+    # === Edge density filtering — remove occluded / blurry / blank frames ===
+    filtered_slides = []
+    for slide in unique_slides:
+        region = _crop_region(slide, crop)
+        gray = cv2.cvtColor(_downscale(region), cv2.COLOR_BGR2GRAY)
+        density = _edge_density(gray)
+        if density >= min_edge_density:
+            filtered_slides.append(slide)
+
+    removed = len(unique_slides) - len(filtered_slides)
+    if removed:
+        print(f"  Edge filter removed {removed} low-quality frames")
+    print(f"  Final: {len(filtered_slides)} slides")
+
+    return filtered_slides
 
 
 def save_slides(slides: list[np.ndarray], output_dir: str) -> list[str]:

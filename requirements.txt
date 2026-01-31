@@ -1,8 +1,17 @@
+# Slide detection
 opencv-python>=4.8.0
-scikit-image>=0.21.0
+
+# PDF generation
 Pillow>=10.0.0
-paddlepaddle>=2.5.0
-paddleocr>=2.7.0
-img2pdf>=0.5.0
+reportlab>=4.0.0
+
+# OCR - DeepSeek OCR 2
+torch
+transformers>=4.46.0
+einops
+safetensors
+sentencepiece
+
+# CLI
 tqdm>=4.65.0
 click>=8.1.0

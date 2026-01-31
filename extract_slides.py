@@ -2,15 +2,19 @@
 """
 PPT Slide Extractor - Extract slides from recorded presentation videos.
 
+Output: one PDF per video (image-only by default, or searchable with --ocr).
+
 Usage:
     python extract_slides.py video.mp4
     python extract_slides.py video.mp4 -o output/
     python extract_slides.py ./videos/ -o output/        # batch
     python extract_slides.py video.mp4 --crop 100,50,1280,720
-    python extract_slides.py video.mp4 --no-ocr --threshold 0.80
+    python extract_slides.py video.mp4 --ocr
 """
 
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import click
@@ -52,18 +56,16 @@ def parse_crop(crop_str: str | None) -> tuple[int, int, int, int] | None:
 
 def process_video(
     video_path: Path,
-    output_base: Path,
+    output_dir: Path,
     threshold: float,
     sample_rate: float,
     crop: tuple[int, int, int, int] | None,
     skip_ocr: bool,
-    skip_pdf: bool,
+    ocr_model=None,
 ):
-    """Process a single video file."""
+    """Process a single video file into a searchable PDF."""
     video_name = video_path.stem
-    video_output = output_base / video_name
-    slides_dir = video_output / "slides"
-    text_dir = video_output / "text"
+    pdf_output = output_dir / f"{video_name}.pdf"
 
     click.echo(f"\n{'='*60}")
     click.echo(f"Video: {video_path.name}")
@@ -81,23 +83,29 @@ def process_video(
         click.echo("  No slides detected. Skipping.")
         return
 
-    # Step 2: Save slide images
-    image_paths = save_slides(slides, str(slides_dir))
+    # Step 2: Save slide images to a temp directory
+    tmp_dir = tempfile.mkdtemp(prefix="ppt_slides_")
+    try:
+        image_paths = save_slides(slides, tmp_dir)
 
-    # Step 3: Generate PDF
-    if not skip_pdf:
-        from pdf_builder import build_pdf
+        if skip_ocr:
+            from pdf_builder import build_image_only_pdf
 
-        pdf_path = str(video_output / "slides.pdf")
-        build_pdf(image_paths, pdf_path)
+            build_image_only_pdf(image_paths, str(pdf_output))
+        else:
+            from ocr_engine import batch_extract
 
-    # Step 4: OCR
-    if not skip_ocr:
-        from ocr_engine import batch_extract
+            model, tokenizer = ocr_model
+            slides_with_text = batch_extract(model, tokenizer, image_paths)
 
-        batch_extract(image_paths, str(text_dir))
+            from pdf_builder import build_searchable_pdf
 
-    click.echo(f"  Done! Output: {video_output}")
+            build_searchable_pdf(slides_with_text, str(pdf_output))
+
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    click.echo(f"  Done! -> {pdf_output}")
 
 
 @click.command()
@@ -110,9 +118,9 @@ def process_video(
 )
 @click.option(
     "--threshold",
-    default=0.85,
+    default=None,
     type=float,
-    help="SSIM threshold for slide change detection (default: 0.85, lower = more sensitive)",
+    help="Histogram correlation threshold (default: auto-detect from video content)",
 )
 @click.option(
     "--sample-rate",
@@ -127,24 +135,20 @@ def process_video(
     help="Crop region for PPT area: x,y,w,h (e.g., 100,50,1280,720)",
 )
 @click.option(
-    "--no-ocr",
+    "--ocr",
     is_flag=True,
     default=False,
-    help="Skip OCR text extraction",
+    help="Enable OCR to generate searchable PDF (slower, requires DeepSeek OCR 2)",
 )
-@click.option(
-    "--no-pdf",
-    is_flag=True,
-    default=False,
-    help="Skip PDF generation",
-)
-def main(input_path, output, threshold, sample_rate, crop, no_ocr, no_pdf):
+def main(input_path, output, threshold, sample_rate, crop, ocr):
     """Extract PPT slides from recorded presentation videos.
 
     INPUT_PATH can be a single video file or a directory containing videos.
+    Output: one PDF per video (image-only by default, searchable with --ocr).
     """
     input_p = Path(input_path)
     output_p = Path(output)
+    output_p.mkdir(parents=True, exist_ok=True)
 
     videos = find_videos(input_p)
     if not videos:
@@ -156,19 +160,28 @@ def main(input_path, output, threshold, sample_rate, crop, no_ocr, no_pdf):
     click.echo(f"Output directory: {output_p.resolve()}")
     if crop_tuple:
         click.echo(f"Crop region: {crop_tuple}")
+    if ocr:
+        click.echo("OCR enabled — generating searchable PDF")
+
+    # Load OCR model once for all videos
+    ocr_model = None
+    if ocr:
+        from ocr_engine import load_model
+
+        ocr_model = load_model()
 
     for video in videos:
         process_video(
             video_path=video,
-            output_base=output_p,
+            output_dir=output_p,
             threshold=threshold,
             sample_rate=sample_rate,
             crop=crop_tuple,
-            skip_ocr=no_ocr,
-            skip_pdf=no_pdf,
+            skip_ocr=not ocr,
+            ocr_model=ocr_model,
         )
 
-    click.echo(f"\nAll done! {len(videos)} video(s) processed.")
+    click.echo(f"\nAll done! {len(videos)} video(s) processed -> {output_p.resolve()}")
 
 
 if __name__ == "__main__":
